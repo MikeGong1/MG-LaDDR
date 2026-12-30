@@ -4,9 +4,9 @@ message: |
   Data-driven RNA phenotyping captures genetically regulated dimensions of the transcriptome. American Journal of Human Genetics, 2026.
   https://doi.org/10.1016/j.ajhg.2026.06.005
 type: software
-title: "MGLaDDR"
+title: "MG-LaDDR"
 authors:
   - name: "MikeGong1"
-repository-code: "https://github.com/MikeGong1/MGLaDDR"
-commit: "aaa575e20ef699d3b3277f74ef04648ab7b92909"
-url: "https://github.com/MikeGong1/MGLaDDR/tree/aaa575e20ef699d3b3277f74ef04648ab7b92909"
+repository-code: "https://github.com/MikeGong1/MG-LaDDR"
+version: "1.0.0"
+url: "https://github.com/MikeGong1/MG-LaDDR/releases/tag/v1.0.0"

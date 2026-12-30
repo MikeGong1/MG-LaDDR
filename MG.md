@@ -1,4 +1,4 @@
-# MGLaDDR
+# MG-LaDDR
 
 Stream coverage and reduce memory use in binning and regression
 
