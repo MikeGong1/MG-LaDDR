@@ -1,10 +1,10 @@
 [build-system]
-requires = ["setuptools>=64", "wheel"]
+requires = ["setuptools>=64", "wheel", "Cython>=3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "laddr"
-version = "1.0.0"
+version = "1.0.0+mg.8"
 description = "Latent Data-Driven RNA phenotyping"
 readme = "README.md"
 license = { file = "LICENSE" }
@@ -14,13 +14,14 @@ authors = [
 dependencies = [
   "bx-python",
   "numpy<2",
-  "pandas",
-  "pyBigWig",
+  "pandas==2.2.3",
+  "pyBigWig==0.3.22",
   "PyYAML",
-  "scikit-fda",
-  "scikit-learn",
+  "scikit-fda==0.9.1",
+  "multimethod==1.12",
+  "scikit-learn==1.5.2",
   "scipy<1.17",
-  "statsmodels",
+  "statsmodels==0.14.4",
   "tqdm",
 ]
 
@@ -34,6 +35,7 @@ package-dir = { "" = "src" }
 where = ["src"]
 
 [tool.setuptools.package-data]
+"laddr" = ["_runs.pyx"]
 "laddr.resources" = [
   "config.default.yaml",
   "config.example.yaml",

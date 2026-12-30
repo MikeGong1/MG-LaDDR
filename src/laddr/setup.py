@@ -114,26 +114,15 @@ def gene_coordinates(exons: pd.DataFrame, chrom_lengths: dict) -> pd.DataFrame:
         DataFrame with index 'gene_id' and columns 'seqname', 'window_start',
         'window_end', 'strand', and 'tss'
     """
-    def gene_coord_single(exons: pd.DataFrame, chrom_lengths: dict) -> pd.DataFrame:
-        """Get various useful coordinates for one gene"""
-        seqname = exons['seqname'].iloc[0]
-        strand = exons['strand'].iloc[0]
-        start = exons['start'].min()
-        end = exons['end'].max()
-        tss = start if strand == '+' else end
-        window_start = max(0, start - 1000)
-        window_end = min(end + 1000, chrom_lengths[seqname])
-        return pd.DataFrame({
-            'seqname': seqname,
-            'window_start': window_start,
-            'window_end': window_end,
-            'strand': strand,
-            'tss': tss,
-        }, index=[0])
-    genes = exons.groupby('gene_id').apply(lambda x: gene_coord_single(x, chrom_lengths), include_groups=False)
-    genes = genes.reset_index(level=1, drop=True)
-    genes = genes.sort_values(by='gene_id')
-    return genes
+    genes = exons.groupby('gene_id', sort=True).agg(
+        seqname=('seqname', 'first'), strand=('strand', 'first'),
+        start=('start', 'min'), end=('end', 'max'))
+    genes['window_start'] = (genes['start'] - 1000).clip(lower=0)
+    lengths = genes['seqname'].map(chrom_lengths.__getitem__)
+    genes['window_end'] = np.minimum(genes['end'] + 1000, lengths)
+    genes['tss'] = np.where(genes['strand'] == '+', genes['start'], genes['end'])
+    return genes[['seqname', 'window_start', 'window_end', 'strand', 'tss']]
+
 
 def setup(gtf: Path, bigwig_manifest: pd.DataFrame, batch_size: int, outdir: Path) -> pd.DataFrame:
     """Process annotations and determine gene batches

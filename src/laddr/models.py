@@ -1,9 +1,6 @@
+from __future__ import annotations
 import numpy as np
 import pandas as pd
-from skfda.representation.basis import BSplineBasis
-from skfda.representation.grid import FDataGrid
-from skfda.preprocessing.dim_reduction import FPCA
-from sklearn.decomposition import PCA
 from tqdm import tqdm
 from pathlib import Path
 import pickle
@@ -43,6 +40,9 @@ class Model:
               cutoff.
         """
         if self.fpca:
+            from skfda.representation.basis import BSplineBasis
+            from skfda.representation.grid import FDataGrid
+            from skfda.preprocessing.dim_reduction import FPCA
             n_bins_with_var = (df.std(axis=1) > 0).sum()
             x = df.values.T
             if self.fpca_x_values == 'bin':
@@ -71,14 +71,19 @@ class Model:
             if var_expl not in {0, 1}:
                 subset_pcs_fpca(model, var_expl, self.fpca_basis)
         else:
+            from sklearn.decomposition import PCA
             df = df.loc[df.std(axis=1) > 0, :]
             if df.shape[0] == 0:
                 return
+            # Reuse exactly the centered values used by NumPy's ddof=0
+            # standard deviation, in the same layout and reduction order.
+            features = df.index
             x = df.values.T
-            # Center and scale the data:
+            del df
             xmean = x.mean(axis=0)
-            xstd = x.std(axis=0)
-            x = (x - xmean) / xstd
+            x = x - xmean
+            xstd = np.sqrt(np.mean(np.square(x), axis=0))
+            x /= xstd
             model = PCA(n_components=var_expl) if var_expl not in {0, 1} else PCA()
             try:
                 model.fit(x)
@@ -87,9 +92,7 @@ class Model:
                 x += np.random.normal(0, 1e-6, size=x.shape)
                 model.fit(x)
             subset_pcs_pca(model, n_pcs_max)
-            self.features = pd.DataFrame(index=df.index) # Save feature stats for transforming new data
-            self.features['mean'] = xmean
-            self.features['std'] = xstd
+            self.features = pd.DataFrame({'mean': xmean, 'std': xstd}, index=features)
         self.model = model
 
     def transform(self, df: pd.DataFrame) -> pd.DataFrame:
@@ -106,6 +109,8 @@ class Model:
         assert self.model is not None
         # Filter df to include same features as the model:
         if self.fpca:
+            from skfda.representation.basis import BSplineBasis
+            from skfda.representation.grid import FDataGrid
             x = df.values.T
             if self.fpca_x_values == 'bin':
                 fd = FDataGrid(x, grid_points=np.arange(x.shape[1]))
@@ -116,19 +121,17 @@ class Model:
                 fd = fd.to_basis(BSplineBasis(n_basis=n_basis, order=self.SPLINE_ORDER))
             mat = self.model.transform(fd).T
         else:
-            df = df.loc[self.features.index, :]
+            if not (df.index.is_unique and df.index.equals(self.features.index)):
+                df = df.loc[self.features.index, :]
             x = df.values.T
             # Center and scale the data using stats from the model-fitting data:
-            x = (x - self.features['mean'].values) / self.features['std'].values
+            x = x - self.features['mean'].values
+            x /= self.features['std'].values
             mat = self.model.transform(x).T
         pc_names = [f'PC{i + 1}' for i in range(mat.shape[0])]
-        out = pd.DataFrame(mat, index=pc_names, columns=df.columns)
-        out.index.set_names('PC', inplace=True)
-        # Add gene_id to index:
-        out.reset_index(inplace=True)
-        out.insert(0, 'gene_id', df.index.get_level_values('gene_id')[0])
-        out.set_index(['gene_id', 'PC'], inplace=True)
-        return out
+        gene = df.index.get_level_values('gene_id')[0]
+        index = pd.MultiIndex.from_product([[gene], pc_names], names=['gene_id', 'PC'])
+        return pd.DataFrame(mat, index=index, columns=df.columns)
 
 def subset_pcs_fpca(fpca: FPCA, var_expl: float, fpca_basis: str):
     """Subset the FPCA model using variance explained cutoff
@@ -162,11 +165,13 @@ def subset_pcs_pca(pca: PCA, n_pcs_max: int):
         n_pcs_max: Maximum number of PCs to keep per gene. Pass 0 for no cutoff.
     """
     if n_pcs_max != 0 and n_pcs_max < pca.n_components_:
-        pca.components_ = pca.components_[:n_pcs_max, :]
+        # A strided slice would keep all discarded loadings alive for
+        # the entire batch. Match the array layout after a pickle round trip.
+        pca.components_ = pca.components_[:n_pcs_max, :].copy(order='A')
         pca.n_components_ = n_pcs_max
-        pca.explained_variance_ = pca.explained_variance_[:n_pcs_max]
-        pca.explained_variance_ratio_ = pca.explained_variance_ratio_[:n_pcs_max]
-        pca.singular_values_ = pca.singular_values_[:n_pcs_max]
+        pca.explained_variance_ = pca.explained_variance_[:n_pcs_max].copy()
+        pca.explained_variance_ratio_ = pca.explained_variance_ratio_[:n_pcs_max].copy()
+        pca.singular_values_ = pca.singular_values_[:n_pcs_max].copy()
         pca.noise_variance_ = None # Could compute if necessary, but omitting otherwise
 
 def fit_batch(
@@ -201,7 +206,7 @@ def fit_batch(
         'models'. The 'models' key contains a dictionary with gene IDs as keys
         and Model objects as values.
     """
-    covg = CoverageData(norm_covg_dirs, batch, min_samples_expressed)
+    covg = CoverageData(norm_covg_dirs, batch, min_samples_expressed, stream=True)
     models = {'var_expl_max': var_expl_max, 'n_pcs_max': n_pcs_max, 'models': {}}
     for gene_id, x in tqdm(covg.by_gene(), total=len(covg.genes), desc="Fitting models"):
         model = Model(fpca, fpca_x_values, fpca_basis)
@@ -249,6 +254,7 @@ def fit(
         outfile = output_dir / f'models_batch_{batch}.pickle'
         with open(outfile, 'wb') as f:
             pickle.dump(models, f)
+        del models
         print(f'Models saved to {outfile}', flush=True)
 
 def transform_batch(norm_covg_dir: Path, batch: int, models_dir: Path, min_samples_expressed: float = 0.5) -> Iterator[pd.DataFrame]:
@@ -266,7 +272,7 @@ def transform_batch(norm_covg_dir: Path, batch: int, models_dir: Path, min_sampl
         DataFrame of transformed data for one gene, with gene ID and PC number
         as index levels and sample IDs as columns.
     """
-    covg = CoverageData([norm_covg_dir], batch, min_samples_expressed)
+    covg = CoverageData([norm_covg_dir], batch, min_samples_expressed, stream=True)
     print('  Loading models...', flush=True)
     models_file = models_dir / f'models_batch_{batch}.pickle'
     with open(models_file, 'rb') as f:

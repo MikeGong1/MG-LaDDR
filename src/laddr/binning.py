@@ -5,19 +5,25 @@ computing latent features.
 """
 
 from collections import defaultdict
-import math
+from contextlib import contextmanager, ExitStack
+from concurrent.futures import ThreadPoolExecutor
+import pyBigWig
 from pathlib import Path
-from queue import PriorityQueue
+from heapq import heappop, heappush
 from typing import Iterator, Optional
 from bx.intervals.intersection import IntervalTree
 import numpy as np
 import pandas as pd
 from tqdm import tqdm
-from .coverage import base_covg_from_bigwigs
+from .coverage import _sample_paths, _scale, base_covg_from_bigwigs
+from ._runs import Cursor, boundaries, read_block, log_columns, window_edges
 
 class AdaptiveBin:
     """Used for the adaptive_covgcorr binning method"""
-    def __init__(self, pos_start, pos_end, coverage, gene_covg, left=None):
+    __slots__ = ('pos_start', 'pos_end', '_coverage', 'gene_covg', 'left', 'right',
+                 'mean_total_covg', 'corr_w_right')
+
+    def __init__(self, pos_start, pos_end, coverage, gene_covg, left=None, *, mean=None):
         """
         Start and end are BED-style 0-based, e.g. for the first base of the
         genome, start=0, end=1. `gene_covg` is the sum of coverage across all
@@ -25,37 +31,92 @@ class AdaptiveBin:
         """
         self.pos_start = pos_start
         self.pos_end = pos_end
-        self.coverage = coverage
+        self._coverage = coverage
         self.gene_covg = gene_covg
         self.left = left
         if left is not None:
             left.right = self
         self.right = None
-        self.mean_total_covg = np.mean(self.coverage)
+        self.mean_total_covg = np.mean(coverage) if mean is None else mean
         self.corr_w_right = None
+
+    @property
+    def coverage(self):
+        # Initial bins share the input matrix. Only merged bins own a vector.
+        values = self._coverage
+        return values[self.pos_start] if isinstance(values, np.ndarray) and values.ndim == 2 else values
+
+    @coverage.setter
+    def coverage(self, values):
+        self._coverage = values
 
     def norm_coverage(self):
         return np.log2(self.coverage / self.gene_covg + 1)
 
     def get_corr_w_right(self):
         if self.right is not None:
-            self.corr_w_right = np.corrcoef(self.norm_coverage(), self.right.norm_coverage())[0, 1]
+            # The inputs are exactly two real, unweighted rows. Keep
+            # NumPy's 2x2 product and both ordered divisions, including
+            # NaN for a constant row, without constructing weight metadata.
+            pair = np.asarray([self.norm_coverage(), self.right.norm_coverage()], dtype=float)
+            pair -= pair.sum(axis=1, keepdims=True) / pair.shape[1]
+            covariance = np.dot(pair, pair.T)
+            covariance *= np.true_divide(1, pair.shape[1] - 1)
+            sd = np.sqrt(covariance.diagonal())
+            r = covariance[0, 1] / sd[0] / sd[1]
+            self.corr_w_right = min(max(r, -1.), 1.)
         else:
             self.corr_w_right = 0
 
     def merge_with_right(self):
         self.pos_end = self.right.pos_end
         right = self.right
-        self.coverage = np.sum([self.coverage, right.coverage], axis=0)
+        a, b = self.coverage, right.coverage
+        # NumPy promotes integer reductions, but floating coverage retains
+        # its dtype and needs only one addition per sample.
+        self._coverage = a + b if isinstance(a, np.ndarray) and a.dtype.kind == 'f' else np.sum([a, b], axis=0)
         self.right = right.right
         if self.right is not None:
             self.right.left = self
-        self.mean_total_covg = np.mean(self.coverage)
+        self.mean_total_covg = self._coverage.mean()
         if self.corr_w_right is not None:
             self.get_corr_w_right()
 
     def __lt__(self, other):
         return self.mean_total_covg < other.mean_total_covg
+
+
+def _correlation_heap(start):
+    """Center adjacent rows once, retaining the original ordered 2x2 products."""
+    q = []
+    limit = max(2, 131072 // max(1, len(start.gene_covg)))
+    current = start
+    while True:
+        nodes = [current]
+        while current.right is not None and len(nodes) < limit:
+            current = current.right
+            nodes.append(current)
+        if len(nodes) > 1:
+            data = np.empty((len(nodes), len(start.gene_covg)))
+            for i, node in enumerate(nodes):
+                data[i] = node.norm_coverage()
+            data -= data.mean(axis=1, keepdims=True)
+            cov = np.empty((len(nodes) - 1, 2, 2))
+            for i, out in enumerate(cov):
+                pair = data[i:i+2]
+                np.dot(pair, pair.T, out=out)
+            cov *= np.true_divide(1, data.shape[1] - 1)
+            sd = np.sqrt(cov.diagonal(axis1=1, axis2=2))
+            corr = np.clip(cov[:, 0, 1] / sd[:, 0] / sd[:, 1], -1., 1.)
+            for node, r in zip(nodes, corr):
+                node.corr_w_right = r
+                heappush(q, (-r, node))
+        # The final row of this chunk is the first row in the next pair.
+        if current.right is None:
+            current.corr_w_right = 0
+            heappush(q, (0, current))
+            return q
+
 
 def get_adaptive_bins_covgcorr(covg: np.ndarray, min_mean_total_covg: float, max_corr: float) -> tuple:
     """Get adaptive bins for a single gene using method "adaptive_covgcorr"
@@ -70,21 +131,25 @@ def get_adaptive_bins_covgcorr(covg: np.ndarray, min_mean_total_covg: float, max
     Returns:
         Tuple of start and end positions of bins
     """
-    q = PriorityQueue()
+    q = []
     # For normalization, set floor to 1 to avoid division by zero
     gene_covg = np.maximum(np.sum(covg, axis=0), 1)
+    means = covg.mean(axis=1) if covg.flags.c_contiguous else [row.mean() for row in covg]
     for i in range(covg.shape[0]):
         left = b if i > 0 else None
-        b = AdaptiveBin(i, i + 1, covg[i, :], gene_covg, left)
+        b = AdaptiveBin(i, i + 1, covg, gene_covg, left, mean=means[i])
         if i == 0:
             start = b
-        q.put((b.mean_total_covg, b))
+        heappush(q, (b.mean_total_covg, b))
 
+    del means
     ## Merge low-coverage bins
-    removed = set() # Keep track of bins that have been merged into others, to ignore since they can't be removed from the queue
+    # Positions are dense and immutable. Preserve stale entries and
+    # tie-breaking in exactly the original heap insertion/removal order.
+    removed = bytearray(covg.shape[0])
     while True:
-        lowest_covg_bin = q.get()[1]
-        if lowest_covg_bin.pos_start in removed:
+        lowest_covg_bin = heappop(q)[1]
+        if removed[lowest_covg_bin.pos_start]:
             continue
         if lowest_covg_bin.mean_total_covg >= min_mean_total_covg:
             break
@@ -92,32 +157,28 @@ def get_adaptive_bins_covgcorr(covg: np.ndarray, min_mean_total_covg: float, max
         if (left is not None) and (right is None or left.mean_total_covg < right.mean_total_covg):
             left.merge_with_right()
         elif right is not None:
-            removed.add(right.pos_start)
+            removed[right.pos_start] = 1
             lowest_covg_bin.merge_with_right()
-            q.put((lowest_covg_bin.mean_total_covg, lowest_covg_bin))
+            heappush(q, (lowest_covg_bin.mean_total_covg, lowest_covg_bin))
         else:
             break
 
     ## Normalize coverage and calculate bin correlations
-    current = start
-    q = PriorityQueue()
-    while current is not None:
-        current.get_corr_w_right()
-        q.put((-current.corr_w_right, current))
-        current = current.right
+    q = _correlation_heap(start)
 
     while True:
-        highest_corr_bin = q.get()[1]
+        highest_corr_bin = heappop(q)[1]
         if highest_corr_bin.corr_w_right <= max_corr:
             break
         highest_corr_bin.merge_with_right()
-        q.put((-highest_corr_bin.corr_w_right, highest_corr_bin))
+        heappush(q, (-highest_corr_bin.corr_w_right, highest_corr_bin))
 
     starts, ends = [], []
     current = start
     while current is not None:
         starts.append(current.pos_start)
         ends.append(current.pos_end)
+        current.left = None
         current = current.right
     return starts, ends
 
@@ -175,6 +236,79 @@ def get_adaptive_bins_covgcorr_batch(
     
     return bins
 
+@contextmanager
+def _open_tracks(paths, median_coverage=None, threads=1):
+    # Only the selected sample columns are open during adaptive binning.
+    with ExitStack() as stack:
+        tracks = []
+        for sample in _sample_paths(paths):
+            handles = {s: stack.enter_context(pyBigWig.open(str(p))) for s, p in sample.items()}
+            scale = _scale(handles, median_coverage)
+            tracks.append({s: (bw, scale, bw.chroms(), sample[s]) for s, bw in handles.items()})
+        # Close the pool before its handles. Results are always read in
+        # manifest order, including after sample_table.sample().
+        mapper = map if threads == 1 else stack.enter_context(ThreadPoolExecutor(threads)).map
+        yield tracks, mapper
+
+
+def _base_variance(tracks, gene, covg_diff, pseudocount, *, calibrate=False):
+    chrom, start, end = str(gene.seqname), int(gene.window_start), int(gene.window_end)
+    samples, mapper = tracks
+    name = chrom.encode()
+    # Group sequential reads on a single core too. Keep the existing
+    # bound on total prefetched blocks across open tracks.
+    blocks = max(1, min(8, 512 // len(samples)))
+
+    def open_cursor(sample):
+        bw, scale, chroms, path = sample[None if None in sample else gene.strand]
+        if chrom not in chroms:
+            raise ValueError(f"Chromosome '{chrom}' not found in bigWig file {path}.\n"
+                             f"Available chromosomes: {list(chroms)}")
+        if start < 0 or end > chroms[chrom] or end <= start:
+            raise RuntimeError("Invalid interval bounds!")
+        return Cursor(bw, name, start, end, blocks), scale
+
+    sources = list(mapper(open_cursor, samples))
+
+    # Preserve both the position of each zero and the original reduction
+    # order. Calibration counts bins on unscaled coverage, even when the
+    # initial threshold comes from depth-normalized coverage.
+    count = 2 if calibrate else 1
+    width = min(end - start, max(1, 2**19 // len(sources)))
+    # At most one full-resolution run per base per track, plus lookahead.
+    # Bounds and row slots are relative to this block, at most 2**19 bases.
+    capacity = (width + 1) * len(sources)
+    bounds = np.empty((capacity, 2), dtype=np.int32)
+    values = np.empty((count, capacity))
+    offsets = np.empty(len(sources) + 1, dtype=np.int64)
+    variance = np.zeros((count, end - start))
+    data = np.empty((width, len(sources)))
+    slots = np.empty(width, dtype=np.int32)
+    positions = np.empty_like(slots)
+    base = np.log2(pseudocount)
+    for left in range(start, end, width):
+        right = min(left + width, end)
+        stop = right + int(covg_diff and right < end)
+        size = right - left
+        n = read_block(sources, left, right, stop, bounds, values, offsets)
+        for k in range(count):
+            x = values[k, :n]
+            x += pseudocount
+            np.log2(x, out=x)
+            if covg_diff:
+                slots[:size].fill(-1)
+            used = log_columns(bounds, x, offsets, data[:size], slots, positions,
+                               covg_diff, right == end, base)
+            dest = variance[k, left-start:right-start]
+            # This workspace is fully rewritten at the next call. Preserve
+            # NumPy's two-pass FP64 variance without a second dense array.
+            rows = data[:used if covg_diff else size]
+            rows -= rows.mean(axis=1, keepdims=True)
+            np.multiply(rows, rows, out=rows)
+            dest[positions[:used] if covg_diff else slice(None)] = rows.mean(axis=1)
+    return variance if calibrate else variance[0]
+
+
 def estimate_var_sum_per_gene(
         genes: pd.DataFrame,
         bigwig_paths: list[Path],
@@ -204,13 +338,9 @@ def estimate_var_sum_per_gene(
         Mean sum of variance per bin across all genes
     """
     total = 0
-    for gene in tqdm(genes.itertuples(index=False), total=genes.shape[0], desc="Calculating variance per gene"):
-        seqname, window_start, window_end, strand = gene.seqname, gene.window_start, gene.window_end, gene.strand
-        covg = base_covg_from_bigwigs(bigwig_paths, seqname, window_start, window_end, median_coverage, strand=strand)
-        covg = np.log2(covg + pseudocount)
-        if covg_diff:
-            covg = np.diff(covg, axis=0, append=np.log2(pseudocount))
-        total += np.sum(np.var(covg, axis=1))
+    with _open_tracks(bigwig_paths, median_coverage) as tracks:
+        for gene in tqdm(genes.itertuples(index=False), total=len(genes), desc="Calculating variance per gene"):
+            total += np.sum(_base_variance(tracks, gene, covg_diff, pseudocount))
     return total / genes.shape[0]
 
 def variance_threshold(
@@ -219,7 +349,8 @@ def variance_threshold(
         bins_per_gene: int,
         median_coverage: Optional[float] = None,
         covg_diff: bool = False,
-        pseudocount: float = 8
+        pseudocount: float = 8,
+        threads: int = 1,
 ) -> float:
     """Estimate the variance threshold needed per bin
 
@@ -246,11 +377,24 @@ def variance_threshold(
     """
     n_genes = min(128, genes.shape[0])
     sub_genes = genes.sample(n_genes, random_state=603)
-    var_per_gene = estimate_var_sum_per_gene(sub_genes, bigwig_paths, median_coverage, covg_diff, pseudocount)
-    initial_threshold = var_per_gene / bins_per_gene
+    raw = []
+    total = 0
+    with _open_tracks(bigwig_paths, median_coverage, threads) as tracks:
+        for gene in tqdm(sub_genes.itertuples(index=False), total=n_genes, desc="Calculating variance per gene"):
+            scaled, unscaled = _base_variance(tracks, gene, covg_diff, pseudocount, calibrate=True)
+            total += np.sum(scaled)
+            # One bit per position plus nonzero values. Restore all zeros
+            # before the threshold scan, including when the threshold is 0.
+            keep = unscaled.view(np.uint64) != 0
+            raw.append((len(unscaled), np.packbits(keep), unscaled[keep]))
+    initial_threshold = (total / n_genes) / bins_per_gene
     print(f'Initial threshold: {initial_threshold}')
-    bins = get_adaptive_bins_var_batch(sub_genes, bigwig_paths, initial_threshold, covg_diff, pseudocount)
-    actual_bins_per_gene = bins.shape[0] / n_genes
+    bin_count = 0
+    for length, mask, nonzero in raw:
+        variance = np.zeros(length)
+        variance[np.unpackbits(mask, count=length).view(bool)] = nonzero
+        bin_count += boundaries(variance, initial_threshold, count_only=True)
+    actual_bins_per_gene = bin_count / n_genes
     new_threshold = initial_threshold * actual_bins_per_gene / bins_per_gene
     print(f'Adjusted threshold: {new_threshold}')
     return new_threshold
@@ -277,54 +421,50 @@ def get_adaptive_bins_var_batch(
     Returns:
         DataFrame with columns 'gene_id', 'seqname', 'start', 'end', 'strand', 'feature'
     """
-    def get_adaptive_bins_var(covg: np.ndarray, var_per_bin: float) -> tuple:
-        covg = np.log2(covg + pseudocount)
-        if covg_diff:
-            covg = np.diff(covg, axis=0, append=np.log2(pseudocount))
-        variance = np.var(covg, axis=1)
-        starts, ends = [0], []
-        varsum = 0
-        for i, var in enumerate(variance[:-1]):
-            varsum += var
-            if varsum >= var_per_bin:
-                ends.append(i + 1)
-                starts.append(i + 1)
-                varsum = 0
-        ends.append(covg.shape[0])
-        return starts, ends
-    def get_adaptive_bins_var_gene(gene: pd.DataFrame) -> pd.DataFrame:
-        seqname, window_start, window_end, strand = gene[['seqname', 'window_start', 'window_end', 'strand']].iloc[0]
-        covg = base_covg_from_bigwigs(bigwig_paths, seqname, window_start, window_end, strand=strand)
-        starts, ends = get_adaptive_bins_var(covg, var_per_bin)
-        bins = pd.DataFrame({
-            'seqname': seqname,
-            'start': starts,
-            'end': ends,
-            'strand': strand,
-            'feature': 'adaptive',
-        })
-        bins['start'] = window_start + bins['start']
-        bins['end'] = window_start + bins['end']
-        assert bins.iloc[0].start == window_start 
-        assert bins.iloc[-1].end == window_end
-        assert bins.start.unique().shape[0] == bins.shape[0]
-        return bins
-    
-    # Add tqdm progress indicator for gene processing
-    gene_groups = list(genes.groupby('gene_id'))
-    all_bins = []
-    
-    for gene_id, gene_data in tqdm(gene_groups, desc="Processing genes"):
-        bins = get_adaptive_bins_var_gene(gene_data)
-        bins['gene_id'] = gene_id
-        all_bins.append(bins)
-    
-    if all_bins:
-        bins = pd.concat(all_bins, ignore_index=True)
-    else:
-        bins = pd.DataFrame(columns=['gene_id', 'seqname', 'start', 'end', 'strand', 'feature'])
-    
-    return bins
+    with _open_tracks(bigwig_paths) as tracks:
+        if 'gene_id' in genes.columns:
+            genes = genes.set_index('gene_id')
+        genes = genes.groupby('gene_id').head(1).sort_index()
+        cuts = _variance_cuts(genes, tracks, var_per_bin, covg_diff, pseudocount)
+        return _variance_bins(genes, cuts)
+
+
+def _variance_cuts(genes, tracks, var_per_bin, covg_diff, pseudocount=8):
+    """Share decoded windows only during binning, never during calibration."""
+    keys = 'seqname' if None in tracks[0][0] else ['seqname', 'strand']
+    cuts = {}
+    for _, group in genes.groupby(keys, sort=False, observed=True, dropna=False):
+        group = group.sort_values(['window_start', 'window_end'])
+        coords = np.ascontiguousarray(group[['window_start', 'window_end']], dtype=np.int64)
+        if np.any(coords[:, 1] <= coords[:, 0]):
+            raise RuntimeError("Invalid interval bounds!")
+        rows = list(group.itertuples())
+        for i, j, stop in window_edges(coords, 65536, 1048576):
+            region = rows[i]._replace(window_end=stop)
+            variance = _base_variance(tracks, region, covg_diff, pseudocount)
+            # The last difference of a subregion may point outside that gene.
+            # boundaries scans only variance[:-1] and resets at each gene.
+            for gene in rows[i:j]:
+                a = gene.window_start - region.window_start
+                b = gene.window_end - region.window_start
+                cuts[gene.Index] = boundaries(variance[a:b], var_per_bin) + gene.window_start
+            del variance
+    return cuts
+
+
+def _variance_bins(genes, cuts):
+    if genes.empty:
+        return pd.DataFrame(columns=['gene_id', 'seqname', 'start', 'end', 'strand', 'feature'])
+    edges = [cuts[g] for g in genes.index]
+    idx = np.repeat(np.arange(len(genes)), [len(v) - 1 for v in edges])
+    return pd.DataFrame({
+        'seqname': genes.seqname.to_numpy()[idx],
+        'start': np.concatenate([v[:-1] for v in edges]),
+        'end': np.concatenate([v[1:] for v in edges]),
+        'strand': genes.strand.to_numpy()[idx],
+        'feature': 'adaptive',
+        'gene_id': genes.index.to_numpy()[idx],
+    })
 
 def add_noncoding_regions(anno: pd.DataFrame, gene: pd.DataFrame) -> pd.DataFrame:
     """Add noncoding regions to the annotations for one gene
@@ -347,20 +487,19 @@ def add_noncoding_regions(anno: pd.DataFrame, gene: pd.DataFrame) -> pd.DataFram
     assert strand in {'+', '-'}
     assert anno.start.unique().shape[0] == anno.shape[0]
     assert (anno.feature == 'exon').all()
-    features, starts, ends = [], [], []
-    if anno.iloc[0].start > window_start:
-        features.append('upstream' if strand == '+' else 'downstream')
-        starts.append(window_start)
-        ends.append(anno.iloc[0].start)
-    for i in range(anno.shape[0] - 1):
-        # Only add intron if there is a gap between exons:
-        if anno.iloc[i + 1].start - anno.iloc[i].end > 0:
-            features.append('intron')
-            starts.append(anno.iloc[i].end)
-            ends.append(anno.iloc[i + 1].start)
-    if anno.iloc[-1].end < window_end:
+    exon_start = anno['start'].to_numpy()
+    exon_end = anno['end'].to_numpy()
+    gaps = exon_start[1:] > exon_end[:-1]
+    starts = exon_end[:-1][gaps].tolist()
+    ends = exon_start[1:][gaps].tolist()
+    features = ['intron'] * len(starts)
+    if exon_start[0] > window_start:
+        features.insert(0, 'upstream' if strand == '+' else 'downstream')
+        starts.insert(0, window_start)
+        ends.insert(0, exon_start[0])
+    if exon_end[-1] < window_end:
         features.append('downstream' if strand == '+' else 'upstream')
-        starts.append(anno.iloc[-1].end)
+        starts.append(exon_end[-1])
         ends.append(window_end)
     nc = pd.DataFrame({
         'seqname': seqname,
@@ -455,12 +594,16 @@ def split_regions_bin_width(anno: pd.DataFrame, bin_width_coding: int, bin_width
         DataFrame with one row per bin, with columns 'seqname', 'start', 'end',
         'strand', 'feature'
     """
-    anno['start2'] = anno['start']
-    anno_grp = anno.groupby(['gene_id', 'start2'])
-    bins = anno_grp.apply(lambda x: split_region_bin_width(x, bin_width_coding, bin_width_noncoding), include_groups=False)
-    bins = bins.reset_index(level='gene_id')
-    bins = bins.reset_index(drop=True)
-    return bins
+    ordered = _ordered_regions(anno)
+    widths = np.where(ordered['feature'] == 'exon', bin_width_coding, bin_width_noncoding)
+    starts, ends = ordered['start'].to_numpy(), ordered['end'].to_numpy()
+    counts = (ends - starts + widths - 1) // widths
+    idx = np.repeat(np.arange(len(ordered)), counts)
+    within = np.arange(len(idx)) - (counts.cumsum() - counts)[idx]
+    begin = starts[idx] + within * widths[idx]
+    finish = np.minimum(begin + widths[idx], ends[idx])
+    return _expanded_regions(ordered, idx, begin, finish)
+
 
 def split_regions_n_bins(anno: pd.DataFrame, n_bins: int) -> pd.DataFrame:
     """Split each region into a fixed number of equal-sized bins
@@ -474,12 +617,10 @@ def split_regions_n_bins(anno: pd.DataFrame, n_bins: int) -> pd.DataFrame:
         DataFrame with one row per bin, with columns 'seqname', 'start', 'end',
         'strand', 'feature'
     """
-    anno['start2'] = anno['start']
-    anno_grp = anno.groupby(['gene_id', 'start2'])
-    bins = anno_grp.apply(lambda x: split_region_n_bins(x, n_bins), include_groups=False)
-    bins = bins.reset_index(level='gene_id')
-    bins = bins.reset_index(drop=True)
-    return bins
+    ordered = _ordered_regions(anno)
+    lengths = ordered['end'].to_numpy() - ordered['start'].to_numpy()
+    return _equal_bins(ordered, np.minimum(lengths, n_bins))
+
 
 def split_large_bins(anno: pd.DataFrame, max_bin_width: int) -> pd.DataFrame:
     """Split large bins into smaller bins
@@ -493,31 +634,37 @@ def split_large_bins(anno: pd.DataFrame, max_bin_width: int) -> pd.DataFrame:
         DataFrame with one row per bin, with columns 'seqname', 'start', 'end',
         'strand', 'feature'
     """
-    def split_large_bin(bin: pd.DataFrame) -> pd.DataFrame:
-        assert bin.shape[0] == 1
-        bin2 = list(bin.itertuples(index=False))[0]
-        if bin2.end - bin2.start <= max_bin_width:
-            return bin
-        bin = bin2
-        n_bins = math.ceil((bin.end - bin.start) / max_bin_width)
-        posns = np.linspace(bin.start, bin.end, n_bins + 1, dtype=int)
-        bins = pd.DataFrame({
-            'seqname': bin.seqname,
-            'start': posns[:-1],
-            'end': posns[1:],
-            'strand': bin.strand,
-            'feature': bin.feature,
-        })
-        assert bins.iloc[0].start == bin.start
-        assert bins.iloc[-1].end == bin.end
-        assert bins.start.unique().shape[0] == bins.shape[0]
-        return bins
-    anno['start2'] = anno['start']
-    anno_grp = anno.groupby(['gene_id', 'start2'])
-    bins = anno_grp.apply(split_large_bin, include_groups=False)
-    bins = bins.reset_index(level='gene_id')
-    bins = bins.reset_index(drop=True)
+    ordered = _ordered_regions(anno)
+    lengths = ordered['end'].to_numpy() - ordered['start'].to_numpy()
+    return _equal_bins(ordered, (lengths + max_bin_width - 1) // max_bin_width)
+
+
+def _ordered_regions(anno):
+    # Match the old sorted groupby, including its one-row-per-key invariant.
+    assert not anno.duplicated(['gene_id', 'start']).any()
+    return anno.sort_values(['gene_id', 'start'])
+
+
+def _expanded_regions(ordered, idx, starts, ends):
+    bins = ordered[['gene_id', 'seqname', 'start', 'end', 'strand', 'feature']].iloc[idx]
+    bins.index = pd.RangeIndex(len(bins))
+    bins['start'], bins['end'] = starts, ends
     return bins
+
+
+def _equal_bins(ordered, counts):
+    # Keep integer linspace rounding for uneven splits. Short regions that
+    # receive exactly one bin per base have integral endpoints.
+    starts = ordered['start'].to_numpy()
+    ends = ordered['end'].to_numpy()
+    idx = np.repeat(np.arange(len(ordered)), counts)
+    out_start, out_end = starts[idx], ends[idx]
+    offsets = counts.cumsum() - counts
+    for i in np.flatnonzero(counts > 1):
+        pos = np.linspace(starts[i], ends[i], counts[i] + 1, dtype=int)
+        part = slice(offsets[i], offsets[i] + counts[i])
+        out_start[part], out_end[part] = pos[:-1], pos[1:]
+    return _expanded_regions(ordered, idx, out_start, out_end)
 
 
 def bins_overlap_exons(bins: pd.DataFrame, exons: pd.DataFrame) -> Iterator[bool]:
@@ -532,13 +679,20 @@ def bins_overlap_exons(bins: pd.DataFrame, exons: pd.DataFrame) -> Iterator[bool
         Iterator of booleans indicating whether each bin overlaps with an exon
         of another gene
     """
-    exon_intervals = defaultdict(IntervalTree)
-    for i, exon in enumerate(exons.itertuples(index=False)):
-        exon_intervals[exon.seqname].add(exon.start, exon.end, [i, exon.gene_id])
-    for bin in bins.itertuples(index=False):
-        overlaps = exon_intervals[bin.seqname].find(bin.start, bin.end)
-        overlaps = [x for x in overlaps if x[1] != bin.gene_id]
-        yield len(overlaps) > 0
+    yield from _overlaps(bins, _index_exons(exons))
+
+
+def _index_exons(exons):
+    trees = defaultdict(IntervalTree)
+    for exon in exons.itertuples(index=False):
+        trees[exon.seqname].add(exon.start, exon.end, exon.gene_id)
+    return trees
+
+
+def _overlaps(bins, trees):
+    for row in bins.itertuples(index=False):
+        yield any(gene != row.gene_id for gene in trees[row.seqname].find(row.start, row.end))
+
 
 def remove_bins_overlapping_exon(bins: pd.DataFrame, exons: pd.DataFrame) -> pd.DataFrame:
     """Remove bins that overlap with an exon of another gene
@@ -551,13 +705,16 @@ def remove_bins_overlapping_exon(bins: pd.DataFrame, exons: pd.DataFrame) -> pd.
     Returns:
         DataFrame of filtered bins
     """
-    overlap = np.array(list(bins_overlap_exons(bins, exons)))
-    percentage = 100 * sum(overlap) / len(overlap)
-    # types_removed = bins.loc[overlap, 'feature'].value_counts()
-    print(f'Removed {sum(overlap)} bins ({percentage:.6}%) that overlapped with an exon of another gene')
-    # print(f'Bin types removed: {types_removed.to_dict()}')
-    bins = bins.loc[~overlap, :]
-    return bins
+    return _remove_overlaps(bins, _index_exons(exons))
+
+
+def _remove_overlaps(bins, trees):
+    overlap = np.fromiter(_overlaps(bins, trees), dtype=bool, count=len(bins))
+    removed = int(overlap.sum())
+    percentage = 100 * removed / len(overlap)
+    print(f'Removed {removed} bins ({percentage:.6}%) that overlapped with an exon of another gene')
+    return bins.loc[~overlap, :].copy()
+
 
 def name_bins_with_gene_coords(bins: pd.DataFrame, genes: pd.DataFrame) -> pd.DataFrame:
     """Name bins with gene-relative coordinates
@@ -597,12 +754,22 @@ def save_bed(bins: pd.DataFrame, chromosomes: list, genes: pd.DataFrame, outfile
           'window_end', 'strand', and 'batch'.
         outfile: Path to save the BED file
     """
-    bins['gene_id2'] = bins['gene_id']
-    bins = bins.groupby('gene_id2').apply(lambda x: name_bins_with_gene_coords(x, genes), include_groups=False)
+    # Match the gene order of groupby.apply before the stable genomic sort.
+    bins = bins.sort_values('gene_id', kind='stable')
+    tss = genes.loc[bins['gene_id'], 'tss'].to_numpy()
+    # The reference uses the first row, even when fixed-width exon
+    # records have no strand. groupby.first() would skip a missing value.
+    first = bins.drop_duplicates('gene_id').set_index('gene_id')['strand']
+    plus = bins['gene_id'].map(first.eq('+')).to_numpy()
+    a, b = bins['start'].to_numpy(), bins['end'].to_numpy()
+    starts = np.where(plus, a - tss, tss - b)
+    ends = np.where(plus, b - tss, tss - a)
+    bins['name'] = [f'{g}_{x}_{y}' for g, x, y in zip(bins['gene_id'], starts, ends)]
     bins = bins[['seqname', 'start', 'end', 'name', 'feature', 'strand']]
     bins['seqname'] = pd.Categorical(bins['seqname'], categories=chromosomes, ordered=True)
     bins = bins.sort_values(by=['seqname', 'start'])
-    bins.to_csv(outfile, sep='\t', index=False, header=False)
+    compression = {'method': 'gzip', 'compresslevel': 1} if str(outfile).endswith('.gz') else 'infer'
+    bins.to_csv(outfile, sep='\t', index=False, header=False, compression=compression)
 
 def adaptive_binning(
     gene_file: Path,
@@ -615,6 +782,7 @@ def adaptive_binning(
     min_mean_total_covg: Optional[float] = None,
     max_corr: Optional[float] = None,
     max_bin_width: Optional[int] = None,
+    threads: int = 1,
 ):
     """Adaptive binning based on RNA-seq coverage patterns
 
@@ -648,26 +816,34 @@ def adaptive_binning(
 
     outdir.mkdir(exist_ok=True)
     batches = sorted(genes['batch'].unique()) if batch is None else [batch]
-    for batch_id in batches:
-        batch_genes = genes.groupby('batch').get_group(batch_id)
-        if binning_method == 'adaptive_covgcorr':
-            assert min_mean_total_covg is not None
-            assert max_corr is not None
-            batch_bins = get_adaptive_bins_covgcorr_batch(batch_genes, bigwig_paths, min_mean_total_covg, max_corr)
-        elif binning_method == 'adaptive_covgvar':
-            assert var_threshold is not None
-            batch_bins = get_adaptive_bins_var_batch(batch_genes, bigwig_paths, var_threshold)
-        elif binning_method == 'adaptive_diffvar':
-            assert var_threshold is not None
-            batch_bins = get_adaptive_bins_var_batch(batch_genes, bigwig_paths, var_threshold, covg_diff=True)
-        else:
-            raise ValueError(f'Invalid binning method: {binning_method}. Expected one of: adaptive_covgcorr, adaptive_covgvar, adaptive_diffvar')
-        if max_bin_width is not None:
-            batch_bins = split_large_bins(batch_bins, max_bin_width)
-        batch_bins = remove_bins_overlapping_exon(batch_bins, exons)
-        outfile = outdir / f'batch_{batch_id}.bed.gz'
-        save_bed(batch_bins, chromosomes, batch_genes, outfile)
-        print(f'Saved batch {batch_id} to {outfile}')
+    grouped = genes.groupby('batch')
+    trees = _index_exons(exons)
+    with ExitStack() as stack:
+        if binning_method in {'adaptive_covgvar', 'adaptive_diffvar'}:
+            tracks = stack.enter_context(_open_tracks(bigwig_paths, threads=threads))
+        for pos, batch_id in enumerate(batches):
+            batch_genes = grouped.get_group(batch_id).sort_index()
+            if binning_method == 'adaptive_covgcorr':
+                assert min_mean_total_covg is not None
+                assert max_corr is not None
+                batch_bins = get_adaptive_bins_covgcorr_batch(batch_genes, bigwig_paths, min_mean_total_covg, max_corr)
+            elif binning_method in {'adaptive_covgvar', 'adaptive_diffvar'}:
+                # Bound the lifetime of the cut arrays. Output batches, exon
+                # exclusions and gene-local coordinates are unchanged.
+                if pos % 32 == 0:
+                    nearby = genes[genes.batch.isin(batches[pos:pos+32])]
+                    cuts = _variance_cuts(nearby, tracks, var_threshold,
+                                          binning_method == 'adaptive_diffvar')
+                batch_bins = _variance_bins(batch_genes, cuts)
+            else:
+                raise ValueError(f'Invalid binning method: {binning_method}. Expected one of: adaptive_covgcorr, adaptive_covgvar, adaptive_diffvar')
+            if max_bin_width is not None:
+                batch_bins = split_large_bins(batch_bins, max_bin_width)
+            batch_bins = _remove_overlaps(batch_bins, trees)
+            outfile = outdir / f'batch_{batch_id}.bed.gz'
+            save_bed(batch_bins, chromosomes, batch_genes, outfile)
+            print(f'Saved batch {batch_id} to {outfile}')
+
 
 def fixed_binning(
     gene_file: Path,
@@ -707,6 +883,7 @@ def fixed_binning(
     exons['feature'] = 'exon'
     exons['batch'] = exons['gene_id'].map(genes['batch'])
     exons_grp = exons.groupby('batch')
+    trees = _index_exons(exons)
 
     outdir.mkdir(exist_ok=True)
     genes_removed = 0
@@ -730,7 +907,7 @@ def fixed_binning(
             batch_bins = split_regions_n_bins(batch_exons, n_bins_per_region)
         if max_bin_width is not None:
             batch_bins = split_large_bins(batch_bins, max_bin_width)
-        batch_bins = remove_bins_overlapping_exon(batch_bins, exons)
+        batch_bins = _remove_overlaps(batch_bins, trees)
 
         # Remove any genes with no exon regions remaining:
         n_genes_before = batch_bins['gene_id'].nunique()

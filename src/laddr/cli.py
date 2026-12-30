@@ -1,15 +1,19 @@
 """Latent Data-Driven RNA phenotyping"""
 
 import argparse
+import csv
+import gzip
+from io import TextIOWrapper
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import List, Optional
 import pandas as pd
 import yaml
 from .binning import adaptive_binning, fixed_binning, variance_threshold
-from .coverage import prepare_coverage
+from .coverage import DEFAULT_SCRATCH_MIB, _output_stream, prepare_coverage
 from .init import init_project
-from .models import fit, transform, inspect_model
+from .models import fit, transform_batch, inspect_model
 from .setup import setup
 
 @dataclass
@@ -146,6 +150,12 @@ def create_parser():
     parser_setup = subparsers.add_parser('setup', help='Process annotations and determine gene batches')
     parser_binning = subparsers.add_parser('binning', help='Partition genes into bins for summarizing coverage data')
     parser_prepare = subparsers.add_parser('coverage', help='Prepare RNA-seq coverage for a batch of genes')
+    parser_prepare.add_argument('--scratch-mib', type=int, default=DEFAULT_SCRATCH_MIB,
+                                help='Disk budget in MiB for grouping batches (default %(default)s). '
+                                     'Use 0 for one batch at a time. A single batch may exceed the budget.')
+    for reader in (parser_setup, parser_binning, parser_prepare):
+        reader.add_argument('--threads', type=int, default=1,
+                            help='Concurrent independent bigWig readers (default 1)')
     parser_fit = subparsers.add_parser('fit', help='Fit latent phenotype models to coverage data')
     parser_transform = subparsers.add_parser('transform', help='Apply fitted models to coverage data')
     parser_inspect = subparsers.add_parser('inspect', help='Extract model data for visualization and analysis')
@@ -220,7 +230,7 @@ def get_sample_table(coverage_config: CoverageConfig, project_dir: Path) -> pd.D
                 df[col] = df[col].apply(lambda p: str((project_dir / p).absolute()) if not Path(p).is_absolute() else p)
         return df
 
-def cli_setup(config: Config, project_dir: Path, sample_table: pd.DataFrame):
+def cli_setup(config: Config, project_dir: Path, sample_table: pd.DataFrame, threads: int = 1):
     """Process annotations and determine workflow parameters"""
     if config.input.gtf is None:
         raise ValueError('gtf is required for setup')
@@ -244,7 +254,8 @@ def cli_setup(config: Config, project_dir: Path, sample_table: pd.DataFrame):
             bigwig_paths=bigwig_manifest,
             bins_per_gene=config.binning.adaptive.bins_per_gene,
             median_coverage=median_coverage,
-            covg_diff=config.binning.method == 'adaptive_diffvar'
+            covg_diff=config.binning.method == 'adaptive_diffvar',
+            threads=threads
         )
         with open(project_dir / 'info' / 'var_per_bin.txt', 'w') as f:
             f.write(f'{var_per_bin:g}')
@@ -275,7 +286,8 @@ def cli_binning(args: argparse.Namespace, config: Config, project_dir: Path, sam
             min_mean_total_covg=config.binning.adaptive.min_mean_total_covg,
             max_corr=config.binning.adaptive.max_corr,
             max_bin_width=config.binning.max_bin_width,
-            batch=args.batch
+            batch=args.batch,
+            threads=args.threads
         )
     elif config.binning.method in ['fixed_width', 'fixed_count']:
         fixed_binning(
@@ -327,7 +339,9 @@ def cli_coverage(args: argparse.Namespace, config: Config, project_dir: Path, sa
         batches=batches,
         pheno_files=pheno_files,
         outdir=project_dir / 'covg_norm' / dataset,
-        median_coverage=median_coverage
+        median_coverage=median_coverage,
+        threads=args.threads,
+        scratch_mib=args.scratch_mib
     )
 
 def cli_fit(args: argparse.Namespace, config: Config, project_dir: Path, sample_table: pd.DataFrame):
@@ -353,6 +367,34 @@ def cli_fit(args: argparse.Namespace, config: Config, project_dir: Path, sample_
         fpca_basis=config.model.fpca.basis
     )
 
+@contextmanager
+def phenotype_writer(outfile):
+    """Write a single TSV stream without keeping an entire chromosome in RAM."""
+    with ExitStack() as stack:
+        sink = fmt = None
+
+        def write(frame):
+            nonlocal sink, fmt
+            if sink is None:
+                raw = stack.enter_context(_output_stream(outfile))
+                packed = gzip.GzipFile(filename=outfile.name, fileobj=raw, mode='wb', compresslevel=1)
+                sink = stack.enter_context(TextIOWrapper(packed, encoding='utf-8', newline=''))
+                csv.writer(sink, delimiter='\t', lineterminator='\n').writerow(
+                    ['gene_id', 'PC', *frame.columns])
+                fmt = '\t'.join(['%g'] * len(frame.columns)) + '\n'
+            for (gene, pc), row in zip(frame.index, frame.to_numpy()):
+                gene = str(gene)
+                if any(char in gene for char in ('\t', '\n', '"')):
+                    gene = '"' + gene.replace('"', '""') + '"'
+                sink.write(f'{gene}\t{pc}\t')
+                # Match pandas' empty NaN fields. Only numeric cells are formatted here.
+                sink.write((fmt % tuple(row)).replace('nan', ''))
+
+        yield write
+        if sink is None:
+            raise ValueError('No objects to concatenate')
+
+
 def cli_transform(args: argparse.Namespace, config: Config, project_dir: Path, sample_table: pd.DataFrame):
     """Apply fitted models to normalized coverage data"""
     if args.dataset is not None:
@@ -365,16 +407,15 @@ def cli_transform(args: argparse.Namespace, config: Config, project_dir: Path, s
     with open(project_dir / 'info' / 'n_batches.txt', 'r') as f:
         n_batches = int(f.read())
     print('=== Generating latent phenotypes ===', flush=True)
-    output = transform(
-        norm_covg_dir=project_dir / 'covg_norm' / dataset,
-        models_dir=project_dir / 'models',
-        n_batches=n_batches,
-        min_samples_expressed=config.input.min_samples_expressed
-    )
     outdir = project_dir / 'phenotypes'
     outfile = outdir / f'latent_phenos.{dataset}.tsv.gz'
     outdir.mkdir(exist_ok=True)
-    output.to_csv(outfile, sep='\t', index=False, float_format='%g')
+    with phenotype_writer(outfile) as write:
+        for batch in range(n_batches):
+            print(f'Transforming batch {batch}', flush=True)
+            for frame in transform_batch(project_dir / 'covg_norm' / dataset, batch,
+                                         project_dir / 'models', config.input.min_samples_expressed):
+                write(frame)
     print(f'Latent phenotypes saved to {outfile}', flush=True)
 
 def cli_inspect(args: argparse.Namespace, project_dir: Path, sample_table: pd.DataFrame):
@@ -419,7 +460,7 @@ def cli():
     sample_table = get_sample_table(config.input.coverage, project_dir)
 
     if args.subcommand == 'setup':
-        cli_setup(config, project_dir, sample_table)
+        cli_setup(config, project_dir, sample_table, args.threads)
     elif args.subcommand == 'binning':
         cli_binning(args, config, project_dir, sample_table)
     elif args.subcommand == 'coverage':
