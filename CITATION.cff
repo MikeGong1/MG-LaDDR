@@ -1,5 +1,8 @@
 cff-version: 1.2.0
-message: "Please cite this software and the original papers listed in the README."
+message: |
+  Please cite this software revision and the original research.
+  Data-driven RNA phenotyping captures genetically regulated dimensions of the transcriptome. American Journal of Human Genetics, 2026.
+  https://doi.org/10.1016/j.ajhg.2026.06.005
 type: software
 title: "MGLaDDR"
 authors:
