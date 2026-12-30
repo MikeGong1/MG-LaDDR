@@ -1,0 +1,9 @@
+cff-version: 1.2.0
+message: "Please cite this software and the original papers listed in the README."
+type: software
+title: "MGLaDDR"
+authors:
+  - name: "MikeGong1"
+repository-code: "https://github.com/MikeGong1/MGLaDDR"
+commit: "aaa575e20ef699d3b3277f74ef04648ab7b92909"
+url: "https://github.com/MikeGong1/MGLaDDR/tree/aaa575e20ef699d3b3277f74ef04648ab7b92909"
